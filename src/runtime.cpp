@@ -18,6 +18,7 @@
 #include "aws/lambda-runtime/outcome.h"
 #include "aws/logging/logging.h"
 #include "aws/http/response.h"
+#include "arena.h"
 
 #include <curl/curl.h>
 #include <curl/curlver.h>
@@ -26,8 +27,10 @@
 #include <chrono>
 #include <array>
 #include <iterator>
-#include <cstdlib> // for strtoul
+#include <cstdlib> // for strtoul, std::abort
 #include <cinttypes>
+#include <cstring>
+#include <strings.h> // for strncasecmp
 
 #define AWS_LAMBDA_RUNTIME_API __attribute__((visibility("default")))
 
@@ -166,6 +169,113 @@ static size_t read_data(char* buffer, size_t size, size_t nitems, void* userdata
     return limit;
 }
 
+// A /next response being received: the body goes into the arena, the headers straight into the request.
+struct next_response {
+    next_response(arena& a, invocation_request& r) : mem(a), req(r) {}
+
+    arena& mem;
+    invocation_request& req;
+    std::string deadline_ms;
+    char* body = nullptr;
+    size_t body_size = 0;
+    bool out_of_memory = false;
+};
+
+static size_t write_data_to_arena(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    if (!ptr) {
+        return 0;
+    }
+    auto* const resp = static_cast<next_response*>(userdata);
+    size_t const n = size * nmemb;
+    if (resp->out_of_memory) {
+        return n; // Drain the rest. get_next reports it.
+    }
+    // The body is the arena's only allocation, so it grows in place, without copies.
+    size_t const new_size = resp->body_size + n;
+    if (!resp->body) {
+        resp->body = static_cast<char*>(resp->mem.allocate(new_size, 1));
+    }
+    else if (!resp->mem.try_extend(resp->body, new_size)) {
+        resp->body = nullptr;
+    }
+    if (!resp->body) {
+        resp->out_of_memory = true;
+        return n;
+    }
+    memcpy(resp->body + resp->body_size, ptr, n);
+    resp->body_size = new_size;
+    return n;
+}
+
+// True if the header name [name, name + name_size) is `expected`, ignoring case.
+static bool header_is(char const* name, size_t name_size, char const* expected)
+{
+    return strlen(expected) == name_size && strncasecmp(name, expected, name_size) == 0;
+}
+
+static size_t write_header_to_request(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    if (!ptr) {
+        return 0;
+    }
+    auto* const resp = static_cast<next_response*>(userdata);
+    size_t const n = size * nmemb;
+    char const* colon = static_cast<char const*>(memchr(ptr, ':', n));
+    if (!colon) {
+        return n; // The status line or the blank line after the headers.
+    }
+
+    char const* name_begin = ptr;
+    char const* name_end = colon;
+    char const* value_begin = colon + 1;
+    char const* value_end = ptr + n;
+    while (name_begin < name_end && is_whitespace(*name_begin)) {
+        ++name_begin;
+    }
+    while (name_end > name_begin && is_whitespace(name_end[-1])) {
+        --name_end;
+    }
+    while (value_begin < value_end && is_whitespace(*value_begin)) {
+        ++value_begin;
+    }
+    while (value_end > value_begin && is_whitespace(value_end[-1])) {
+        --value_end;
+    }
+    size_t const name_size = static_cast<size_t>(name_end - name_begin);
+
+    invocation_request& req = resp->req;
+    std::string* field = nullptr;
+    if (header_is(name_begin, name_size, REQUEST_ID_HEADER)) {
+        field = &req.request_id;
+    }
+    else if (header_is(name_begin, name_size, TRACE_ID_HEADER)) {
+        field = &req.xray_trace_id;
+    }
+    else if (header_is(name_begin, name_size, CLIENT_CONTEXT_HEADER)) {
+        field = &req.client_context;
+    }
+    else if (header_is(name_begin, name_size, COGNITO_IDENTITY_HEADER)) {
+        field = &req.cognito_identity;
+    }
+    else if (header_is(name_begin, name_size, FUNCTION_ARN_HEADER)) {
+        field = &req.function_arn;
+    }
+    else if (header_is(name_begin, name_size, TENANT_ID_HEADER)) {
+        field = &req.tenant_id;
+    }
+    else if (header_is(name_begin, name_size, INVOCATION_ID_HEADER)) {
+        field = &req.invocation_id;
+    }
+    else if (header_is(name_begin, name_size, DEADLINE_MS_HEADER)) {
+        field = &resp->deadline_ms;
+    }
+    if (field) {
+        field->assign(value_begin, value_end);
+    }
+    return n;
+}
+
 #ifndef NDEBUG
 static int rt_curl_debug_callback(CURL* handle, curl_infotype type, char* data, size_t size, void* userdata)
 {
@@ -219,8 +329,8 @@ void runtime::set_curl_next_options()
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_URL, m_endpoints[Endpoints::NEXT].c_str());
 
-    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data);
-    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERFUNCTION, write_header);
+    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data_to_arena);
+    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERFUNCTION, write_header_to_request);
 
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_PROXY, "");
 
@@ -252,9 +362,50 @@ void runtime::set_curl_post_result_options()
 #endif
 }
 
+// The function's memory size, from AWS_LAMBDA_FUNCTION_MEMORY_SIZE (in MB).
+// Outside Lambda it is not set: use 128 MB, the smallest Lambda function.
+static size_t function_memory_bytes()
+{
+    constexpr unsigned long default_mb = 128;
+    unsigned long mb = default_mb;
+    if (char const* env = std::getenv("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")) {
+        constexpr int base = 10;
+        unsigned long const v = strtoul(env, nullptr, base);
+        if (v > 0) {
+            mb = v;
+        }
+    }
+    return static_cast<size_t>(mb) << 20;
+}
+
+// Reserves an arena as large as the function's memory, or aborts: without it the runtime cannot receive invocations.
+static arena create_arena_or_abort()
+{
+    size_t const capacity = function_memory_bytes();
+    auto made = arena::create(capacity);
+    if (!made.is_success()) {
+        logging::log_error(LOG_TAG, "Failed to reserve %zu bytes for the runtime's arena. Aborting!", capacity);
+        std::abort();
+    }
+    return std::move(made).get_result();
+}
+
+// The arena this thread receives invocations into. It is reserved the first time the thread calls get_next and
+// released when the thread exits. One per thread, so runtimes on different threads never share it.
+// It is as large as the function's memory, but only the pages it touches count against that memory.
+static arena& thread_arena()
+{
+    thread_local arena a = create_arena_or_abort();
+    return a;
+}
+
 runtime::next_outcome runtime::get_next()
 {
-    http::response resp;
+    arena& a = thread_arena();
+    a.reset(); // The previous invocation was copied out of the arena. Its memory is free again.
+
+    invocation_request req;
+    next_response resp(a, req);
     set_curl_next_options();
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERDATA, &resp);
@@ -280,71 +431,38 @@ runtime::next_outcome runtime::get_next()
         return aws::http::response_code::REQUEST_NOT_MADE;
     }
 
-    {
-        long resp_code;
-        curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_RESPONSE_CODE, &resp_code);
-        resp.set_response_code(static_cast<aws::http::response_code>(resp_code));
-    }
-
-    {
-        char* content_type = nullptr;
-        curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_CONTENT_TYPE, &content_type);
-        resp.set_content_type(content_type);
-    }
-
-    if (!is_success(resp.get_response_code())) {
+    long resp_code;
+    curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_RESPONSE_CODE, &resp_code);
+    auto const response_code = static_cast<aws::http::response_code>(resp_code);
+    if (!is_success(response_code)) {
         logging::log_error(
-            LOG_TAG,
-            "Failed to get next invocation. Http Response code: %d",
-            static_cast<int>(resp.get_response_code()));
-        return resp.get_response_code();
+            LOG_TAG, "Failed to get next invocation. Http Response code: %d", static_cast<int>(response_code));
+        return response_code;
     }
 
-    auto out = resp.get_header(REQUEST_ID_HEADER);
-    if (!out.is_success()) {
+    if (resp.out_of_memory) {
+        logging::log_error(LOG_TAG, "The invocation does not fit in the runtime's arena of %zu bytes.", a.capacity());
+        return aws::http::response_code::REQUEST_ENTITY_TOO_LARGE;
+    }
+
+    if (req.request_id.empty()) {
         logging::log_error(LOG_TAG, "Failed to find header %s in response", REQUEST_ID_HEADER);
         return aws::http::response_code::REQUEST_NOT_MADE;
     }
-    invocation_request req;
-    req.payload = resp.get_body();
-    req.request_id = std::move(out).get_result();
-    req.content_type = resp.get_content_type();
 
-    out = resp.get_header(TRACE_ID_HEADER);
-    if (out.is_success()) {
-        req.xray_trace_id = std::move(out).get_result();
+    if (resp.body_size) {
+        req.payload.assign(resp.body, resp.body_size);
     }
 
-    out = resp.get_header(CLIENT_CONTEXT_HEADER);
-    if (out.is_success()) {
-        req.client_context = std::move(out).get_result();
+    char* content_type = nullptr;
+    curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_CONTENT_TYPE, &content_type);
+    if (content_type) {
+        req.content_type = content_type;
     }
 
-    out = resp.get_header(COGNITO_IDENTITY_HEADER);
-    if (out.is_success()) {
-        req.cognito_identity = std::move(out).get_result();
-    }
-
-    out = resp.get_header(FUNCTION_ARN_HEADER);
-    if (out.is_success()) {
-        req.function_arn = std::move(out).get_result();
-    }
-
-    out = resp.get_header(TENANT_ID_HEADER);
-    if (out.is_success()) {
-        req.tenant_id = std::move(out).get_result();
-    }
-
-    out = resp.get_header(INVOCATION_ID_HEADER);
-    if (out.is_success()) {
-        req.invocation_id = std::move(out).get_result();
-    }
-
-    out = resp.get_header(DEADLINE_MS_HEADER);
-    if (out.is_success()) {
-        auto const& deadline_string = std::move(out).get_result();
+    if (!resp.deadline_ms.empty()) {
         constexpr int base = 10;
-        const unsigned long ms = strtoul(deadline_string.c_str(), nullptr, base);
+        const unsigned long ms = strtoul(resp.deadline_ms.c_str(), nullptr, base);
         assert(ms > 0);
         assert(ms < ULONG_MAX);
         req.deadline += std::chrono::milliseconds(ms);
@@ -354,7 +472,7 @@ runtime::next_outcome runtime::get_next()
             req.payload.c_str(),
             static_cast<int64_t>(req.get_time_remaining().count()));
     }
-    return {req};
+    return {std::move(req)};
 }
 
 runtime::post_outcome runtime::post_success(

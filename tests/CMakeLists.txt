@@ -13,8 +13,11 @@ FetchContent_MakeAvailable(gtest)
 add_executable(unit_tests
     unit/resolved_tls_profile_header_test.cpp
     unit/thread_local_curl_test.cpp
-    unit/unit_tests.cpp)
+    unit/unit_tests.cpp
+    unit/arena_tests.cpp)
 target_link_libraries(unit_tests PRIVATE gtest_main aws-lambda-runtime)
+# The arena is internal to the runtime: its header is in src/.
+target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 include(GoogleTest)
 gtest_discover_tests(unit_tests
