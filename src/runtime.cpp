@@ -43,6 +43,7 @@ static constexpr auto DEADLINE_MS_HEADER = "lambda-runtime-deadline-ms";
 static constexpr auto FUNCTION_ARN_HEADER = "lambda-runtime-invoked-function-arn";
 static constexpr auto TENANT_ID_HEADER = "lambda-runtime-aws-tenant-id";
 static constexpr auto INVOCATION_ID_HEADER = "lambda-runtime-invocation-id";
+static constexpr auto RESOLVED_TLS_PROFILE_HEADER = "lambda-runtime-resolved-tls-profile";
 struct curl_handle_wrapper {
     CURL* handle;
     curl_handle_wrapper() : handle(curl_easy_init()) {}
@@ -179,8 +180,20 @@ static int rt_curl_debug_callback(CURL* handle, curl_infotype type, char* data, 
 
 runtime::runtime(std::string const& endpoint) : runtime(endpoint, "AWS_Lambda_Cpp/" + std::string(get_version())) {}
 
+// Empty when _AWS_LAMBDA_RESOLVED_TLS_PROFILE is unset or empty, so the header is skipped.
+static std::string build_resolved_tls_profile_header()
+{
+    char const* const resolved = std::getenv("_AWS_LAMBDA_RESOLVED_TLS_PROFILE");
+    if (resolved == nullptr || resolved[0] == '\0') {
+        return std::string();
+    }
+    return std::string(RESOLVED_TLS_PROFILE_HEADER) + ": " + resolved;
+}
+
 runtime::runtime(std::string const& endpoint, std::string const& user_agent)
-    : m_user_agent_header("User-Agent: " + user_agent), m_endpoints{
+    : m_user_agent_header("User-Agent: " + user_agent),
+      m_resolved_tls_profile_header(build_resolved_tls_profile_header()),
+      m_endpoints{
                                                             {endpoint + "/2018-06-01/runtime/init/error",
                                                              endpoint + "/2018-06-01/runtime/invocation/next",
                                                              endpoint + "/2018-06-01/runtime/invocation/"}}
@@ -248,6 +261,9 @@ runtime::next_outcome runtime::get_next()
 
     curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, m_user_agent_header.c_str());
+    if (!m_resolved_tls_profile_header.empty()) {
+        headers = curl_slist_append(headers, m_resolved_tls_profile_header.c_str());
+    }
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HTTPHEADER, headers);
 
     logging::log_debug(LOG_TAG, "Making request to %s", m_endpoints[Endpoints::NEXT].c_str());
