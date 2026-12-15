@@ -236,6 +236,7 @@ private:
         std::string const& xray_response,
         std::string const& invocation_id);
     std::string const m_user_agent_header;
+    std::string const m_resolved_tls_profile_header;
     std::array<std::string const, 3> const m_endpoints;
 };
 
