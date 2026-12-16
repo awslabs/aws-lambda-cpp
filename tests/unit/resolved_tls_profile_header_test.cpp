@@ -34,7 +34,8 @@ static std::string capture_next_request()
             }
             request.append(buf, n);
         }
-        std::string const response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        std::string const response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                     "0\r\nConnection: close\r\n\r\n";
         write(conn, response.data(), response.size());
         close(conn);
     });
