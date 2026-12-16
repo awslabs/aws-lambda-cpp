@@ -227,6 +227,10 @@ public:
     post_outcome post_init_error(runtime_response const& init_error_response);
 
 private:
+    friend void run_handler(std::function<invocation_response(invocation_request const&)> const& handler);
+
+    // Like get_next, but receives the invocation into req, reusing the memory its strings already hold.
+    post_outcome get_next_into(invocation_request& req);
     void set_curl_next_options();
     static void set_curl_post_result_options();
     post_outcome do_post(

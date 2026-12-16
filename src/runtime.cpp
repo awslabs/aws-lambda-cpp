@@ -18,7 +18,6 @@
 #include "aws/lambda-runtime/outcome.h"
 #include "aws/logging/logging.h"
 #include "aws/http/response.h"
-#include "arena.h"
 
 #include <curl/curl.h>
 #include <curl/curlver.h>
@@ -27,7 +26,7 @@
 #include <chrono>
 #include <array>
 #include <iterator>
-#include <cstdlib> // for strtoul, std::abort
+#include <cstdlib> // for strtoul
 #include <cinttypes>
 #include <cstring>
 #include <strings.h> // for strncasecmp
@@ -169,42 +168,22 @@ static size_t read_data(char* buffer, size_t size, size_t nitems, void* userdata
     return limit;
 }
 
-// A /next response being received: the body goes into the arena, the headers straight into the request.
+// A /next response being received: the body and the headers go straight into the request.
 struct next_response {
-    next_response(arena& a, invocation_request& r) : mem(a), req(r) {}
+    explicit next_response(invocation_request& r) : req(r) {}
 
-    arena& mem;
     invocation_request& req;
     std::string deadline_ms;
-    char* body = nullptr;
-    size_t body_size = 0;
-    bool out_of_memory = false;
 };
 
-static size_t write_data_to_arena(char* ptr, size_t size, size_t nmemb, void* userdata)
+static size_t write_data_to_request(char* ptr, size_t size, size_t nmemb, void* userdata)
 {
     if (!ptr) {
         return 0;
     }
     auto* const resp = static_cast<next_response*>(userdata);
     size_t const n = size * nmemb;
-    if (resp->out_of_memory) {
-        return n; // Drain the rest. get_next reports it.
-    }
-    // The body is the arena's only allocation, so it grows in place, without copies.
-    size_t const new_size = resp->body_size + n;
-    if (!resp->body) {
-        resp->body = static_cast<char*>(resp->mem.allocate(new_size, 1));
-    }
-    else if (!resp->mem.try_extend(resp->body, new_size)) {
-        resp->body = nullptr;
-    }
-    if (!resp->body) {
-        resp->out_of_memory = true;
-        return n;
-    }
-    memcpy(resp->body + resp->body_size, ptr, n);
-    resp->body_size = new_size;
+    resp->req.payload.append(ptr, n);
     return n;
 }
 
@@ -329,7 +308,7 @@ void runtime::set_curl_next_options()
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_URL, m_endpoints[Endpoints::NEXT].c_str());
 
-    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data_to_arena);
+    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data_to_request);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERFUNCTION, write_header_to_request);
 
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_PROXY, "");
@@ -362,50 +341,36 @@ void runtime::set_curl_post_result_options()
 #endif
 }
 
-// The function's memory size, from AWS_LAMBDA_FUNCTION_MEMORY_SIZE (in MB).
-// Outside Lambda it is not set: use 128 MB, the smallest Lambda function.
-static size_t function_memory_bytes()
+// Empties every field for the next invocation, so nothing carries over from the previous one.
+// clear() keeps each string's capacity, so a reused request receives its payload into memory it already has.
+static void clear_request(invocation_request& req)
 {
-    constexpr unsigned long default_mb = 128;
-    unsigned long mb = default_mb;
-    if (char const* env = std::getenv("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")) {
-        constexpr int base = 10;
-        unsigned long const v = strtoul(env, nullptr, base);
-        if (v > 0) {
-            mb = v;
-        }
-    }
-    return static_cast<size_t>(mb) << 20;
-}
-
-// Reserves an arena as large as the function's memory, or aborts: without it the runtime cannot receive invocations.
-static arena create_arena_or_abort()
-{
-    size_t const capacity = function_memory_bytes();
-    auto made = arena::create(capacity);
-    if (!made.is_success()) {
-        logging::log_error(LOG_TAG, "Failed to reserve %zu bytes for the runtime's arena. Aborting!", capacity);
-        std::abort();
-    }
-    return std::move(made).get_result();
-}
-
-// The arena this thread receives invocations into. It is reserved the first time the thread calls get_next and
-// released when the thread exits. One per thread, so runtimes on different threads never share it.
-// It is as large as the function's memory, but only the pages it touches count against that memory.
-static arena& thread_arena()
-{
-    thread_local arena a = create_arena_or_abort();
-    return a;
+    req.payload.clear();
+    req.request_id.clear();
+    req.xray_trace_id.clear();
+    req.client_context.clear();
+    req.cognito_identity.clear();
+    req.function_arn.clear();
+    req.content_type.clear();
+    req.deadline = {};
+    req.tenant_id.clear();
+    req.invocation_id.clear();
 }
 
 runtime::next_outcome runtime::get_next()
 {
-    arena& a = thread_arena();
-    a.reset(); // The previous invocation was copied out of the arena. Its memory is free again.
-
     invocation_request req;
-    next_response resp(a, req);
+    auto const outcome = get_next_into(req);
+    if (!outcome.is_success()) {
+        return outcome.get_failure();
+    }
+    return {std::move(req)};
+}
+
+runtime::post_outcome runtime::get_next_into(invocation_request& req)
+{
+    clear_request(req);
+    next_response resp(req);
     set_curl_next_options();
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERDATA, &resp);
@@ -440,18 +405,9 @@ runtime::next_outcome runtime::get_next()
         return response_code;
     }
 
-    if (resp.out_of_memory) {
-        logging::log_error(LOG_TAG, "The invocation does not fit in the runtime's arena of %zu bytes.", a.capacity());
-        return aws::http::response_code::REQUEST_ENTITY_TOO_LARGE;
-    }
-
     if (req.request_id.empty()) {
         logging::log_error(LOG_TAG, "Failed to find header %s in response", REQUEST_ID_HEADER);
         return aws::http::response_code::REQUEST_NOT_MADE;
-    }
-
-    if (resp.body_size) {
-        req.payload.assign(resp.body, resp.body_size);
     }
 
     char* content_type = nullptr;
@@ -472,7 +428,7 @@ runtime::next_outcome runtime::get_next()
             req.payload.c_str(),
             static_cast<int64_t>(req.get_time_remaining().count()));
     }
-    return {std::move(req)};
+    return no_result{};
 }
 
 runtime::post_outcome runtime::post_success(
@@ -625,8 +581,11 @@ void run_handler(std::function<invocation_response(invocation_request const&)> c
     size_t retries = 0;
     size_t const max_retries = 3;
 
+    // Reused for every invocation. Its strings keep their memory, so receiving a large payload does not fault in new
+    // pages each time.
+    invocation_request req;
     while (retries < max_retries) {
-        auto next_outcome = rt.get_next();
+        auto const next_outcome = rt.get_next_into(req);
         if (!next_outcome.is_success()) {
             if (next_outcome.get_failure() == aws::http::response_code::REQUEST_NOT_MADE) {
                 ++retries;
@@ -643,7 +602,6 @@ void run_handler(std::function<invocation_response(invocation_request const&)> c
 
         retries = 0;
 
-        auto const req = std::move(next_outcome).get_result();
         logging::log_info(LOG_TAG, "Invoking user handler");
         const invocation_response res = handler(req);
         logging::log_info(LOG_TAG, "Invoking user handler completed.");
