@@ -202,6 +202,14 @@ public:
     next_outcome get_next();
 
     /**
+     * Ask lambda for an invocation, and receive it into req.
+     * Everything req held before is replaced, but the memory of its strings is reused. Passing the same request every
+     * time is much faster than get_next for large payloads.
+     * If this fails, the contents of req are unspecified.
+     */
+    outcome<no_result, aws::http::response_code> get_next_into(invocation_request& req);
+
+    /**
      * Tells lambda that the function has succeeded.
      */
     post_outcome post_success(

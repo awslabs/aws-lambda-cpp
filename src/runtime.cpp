@@ -28,6 +28,8 @@
 #include <iterator>
 #include <cstdlib> // for strtoul
 #include <cinttypes>
+#include <cstring>
+#include <strings.h> // for strncasecmp
 
 #define AWS_LAMBDA_RUNTIME_API __attribute__((visibility("default")))
 
@@ -166,6 +168,93 @@ static size_t read_data(char* buffer, size_t size, size_t nitems, void* userdata
     return limit;
 }
 
+// A /next response being received: the body and the headers go straight into the request.
+struct next_response {
+    explicit next_response(invocation_request& r) : req(r) {}
+
+    invocation_request& req;
+    std::string deadline_ms;
+};
+
+static size_t write_data_to_request(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    if (!ptr) {
+        return 0;
+    }
+    auto* const resp = static_cast<next_response*>(userdata);
+    size_t const n = size * nmemb;
+    resp->req.payload.append(ptr, n);
+    return n;
+}
+
+// True if the header name [name, name + name_size) is `expected`, ignoring case.
+static bool header_is(char const* name, size_t name_size, char const* expected)
+{
+    return strlen(expected) == name_size && strncasecmp(name, expected, name_size) == 0;
+}
+
+static size_t write_header_to_request(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    if (!ptr) {
+        return 0;
+    }
+    auto* const resp = static_cast<next_response*>(userdata);
+    size_t const n = size * nmemb;
+    char const* colon = static_cast<char const*>(memchr(ptr, ':', n));
+    if (!colon) {
+        return n; // The status line or the blank line after the headers.
+    }
+
+    char const* name_begin = ptr;
+    char const* name_end = colon;
+    char const* value_begin = colon + 1;
+    char const* value_end = ptr + n;
+    while (name_begin < name_end && is_whitespace(*name_begin)) {
+        ++name_begin;
+    }
+    while (name_end > name_begin && is_whitespace(name_end[-1])) {
+        --name_end;
+    }
+    while (value_begin < value_end && is_whitespace(*value_begin)) {
+        ++value_begin;
+    }
+    while (value_end > value_begin && is_whitespace(value_end[-1])) {
+        --value_end;
+    }
+    size_t const name_size = static_cast<size_t>(name_end - name_begin);
+
+    invocation_request& req = resp->req;
+    std::string* field = nullptr;
+    if (header_is(name_begin, name_size, REQUEST_ID_HEADER)) {
+        field = &req.request_id;
+    }
+    else if (header_is(name_begin, name_size, TRACE_ID_HEADER)) {
+        field = &req.xray_trace_id;
+    }
+    else if (header_is(name_begin, name_size, CLIENT_CONTEXT_HEADER)) {
+        field = &req.client_context;
+    }
+    else if (header_is(name_begin, name_size, COGNITO_IDENTITY_HEADER)) {
+        field = &req.cognito_identity;
+    }
+    else if (header_is(name_begin, name_size, FUNCTION_ARN_HEADER)) {
+        field = &req.function_arn;
+    }
+    else if (header_is(name_begin, name_size, TENANT_ID_HEADER)) {
+        field = &req.tenant_id;
+    }
+    else if (header_is(name_begin, name_size, INVOCATION_ID_HEADER)) {
+        field = &req.invocation_id;
+    }
+    else if (header_is(name_begin, name_size, DEADLINE_MS_HEADER)) {
+        field = &resp->deadline_ms;
+    }
+    if (field) {
+        field->assign(value_begin, value_end);
+    }
+    return n;
+}
+
 #ifndef NDEBUG
 static int rt_curl_debug_callback(CURL* handle, curl_infotype type, char* data, size_t size, void* userdata)
 {
@@ -194,9 +283,9 @@ runtime::runtime(std::string const& endpoint, std::string const& user_agent)
     : m_user_agent_header("User-Agent: " + user_agent),
       m_resolved_tls_profile_header(build_resolved_tls_profile_header()),
       m_endpoints{
-                                                            {endpoint + "/2018-06-01/runtime/init/error",
-                                                             endpoint + "/2018-06-01/runtime/invocation/next",
-                                                             endpoint + "/2018-06-01/runtime/invocation/"}}
+          {endpoint + "/2018-06-01/runtime/init/error",
+           endpoint + "/2018-06-01/runtime/invocation/next",
+           endpoint + "/2018-06-01/runtime/invocation/"}}
 {
     if (!lambda_runtime::m_curl_handle) {
         logging::log_error(LOG_TAG, "Failed to acquire curl easy handle for next.");
@@ -219,8 +308,8 @@ void runtime::set_curl_next_options()
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_URL, m_endpoints[Endpoints::NEXT].c_str());
 
-    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data);
-    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERFUNCTION, write_header);
+    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEFUNCTION, write_data_to_request);
+    curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERFUNCTION, write_header_to_request);
 
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_PROXY, "");
 
@@ -252,9 +341,36 @@ void runtime::set_curl_post_result_options()
 #endif
 }
 
+// Empties every field for the next invocation, so nothing carries over from the previous one.
+// clear() keeps each string's capacity, so a reused request receives its payload into memory it already has.
+static void clear_request(invocation_request& req)
+{
+    req.payload.clear();
+    req.request_id.clear();
+    req.xray_trace_id.clear();
+    req.client_context.clear();
+    req.cognito_identity.clear();
+    req.function_arn.clear();
+    req.content_type.clear();
+    req.deadline = {};
+    req.tenant_id.clear();
+    req.invocation_id.clear();
+}
+
 runtime::next_outcome runtime::get_next()
 {
-    http::response resp;
+    invocation_request req;
+    auto const outcome = get_next_into(req);
+    if (!outcome.is_success()) {
+        return outcome.get_failure();
+    }
+    return {std::move(req)};
+}
+
+outcome<no_result, aws::http::response_code> runtime::get_next_into(invocation_request& req)
+{
+    clear_request(req);
+    next_response resp(req);
     set_curl_next_options();
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(lambda_runtime::m_curl_handle, CURLOPT_HEADERDATA, &resp);
@@ -280,71 +396,29 @@ runtime::next_outcome runtime::get_next()
         return aws::http::response_code::REQUEST_NOT_MADE;
     }
 
-    {
-        long resp_code;
-        curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_RESPONSE_CODE, &resp_code);
-        resp.set_response_code(static_cast<aws::http::response_code>(resp_code));
-    }
-
-    {
-        char* content_type = nullptr;
-        curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_CONTENT_TYPE, &content_type);
-        resp.set_content_type(content_type);
-    }
-
-    if (!is_success(resp.get_response_code())) {
+    long resp_code;
+    curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_RESPONSE_CODE, &resp_code);
+    auto const response_code = static_cast<aws::http::response_code>(resp_code);
+    if (!is_success(response_code)) {
         logging::log_error(
-            LOG_TAG,
-            "Failed to get next invocation. Http Response code: %d",
-            static_cast<int>(resp.get_response_code()));
-        return resp.get_response_code();
+            LOG_TAG, "Failed to get next invocation. Http Response code: %d", static_cast<int>(response_code));
+        return response_code;
     }
 
-    auto out = resp.get_header(REQUEST_ID_HEADER);
-    if (!out.is_success()) {
+    if (req.request_id.empty()) {
         logging::log_error(LOG_TAG, "Failed to find header %s in response", REQUEST_ID_HEADER);
         return aws::http::response_code::REQUEST_NOT_MADE;
     }
-    invocation_request req;
-    req.payload = resp.get_body();
-    req.request_id = std::move(out).get_result();
-    req.content_type = resp.get_content_type();
 
-    out = resp.get_header(TRACE_ID_HEADER);
-    if (out.is_success()) {
-        req.xray_trace_id = std::move(out).get_result();
+    char* content_type = nullptr;
+    curl_easy_getinfo(lambda_runtime::m_curl_handle, CURLINFO_CONTENT_TYPE, &content_type);
+    if (content_type) {
+        req.content_type = content_type;
     }
 
-    out = resp.get_header(CLIENT_CONTEXT_HEADER);
-    if (out.is_success()) {
-        req.client_context = std::move(out).get_result();
-    }
-
-    out = resp.get_header(COGNITO_IDENTITY_HEADER);
-    if (out.is_success()) {
-        req.cognito_identity = std::move(out).get_result();
-    }
-
-    out = resp.get_header(FUNCTION_ARN_HEADER);
-    if (out.is_success()) {
-        req.function_arn = std::move(out).get_result();
-    }
-
-    out = resp.get_header(TENANT_ID_HEADER);
-    if (out.is_success()) {
-        req.tenant_id = std::move(out).get_result();
-    }
-
-    out = resp.get_header(INVOCATION_ID_HEADER);
-    if (out.is_success()) {
-        req.invocation_id = std::move(out).get_result();
-    }
-
-    out = resp.get_header(DEADLINE_MS_HEADER);
-    if (out.is_success()) {
-        auto const& deadline_string = std::move(out).get_result();
+    if (!resp.deadline_ms.empty()) {
         constexpr int base = 10;
-        const unsigned long ms = strtoul(deadline_string.c_str(), nullptr, base);
+        const unsigned long ms = strtoul(resp.deadline_ms.c_str(), nullptr, base);
         assert(ms > 0);
         assert(ms < ULONG_MAX);
         req.deadline += std::chrono::milliseconds(ms);
@@ -354,7 +428,7 @@ runtime::next_outcome runtime::get_next()
             req.payload.c_str(),
             static_cast<int64_t>(req.get_time_remaining().count()));
     }
-    return {req};
+    return no_result{};
 }
 
 runtime::post_outcome runtime::post_success(
@@ -507,8 +581,11 @@ void run_handler(std::function<invocation_response(invocation_request const&)> c
     size_t retries = 0;
     size_t const max_retries = 3;
 
+    // Reused for every invocation. Its strings keep their memory, so receiving a large payload does not fault in new
+    // pages each time.
+    invocation_request req;
     while (retries < max_retries) {
-        auto next_outcome = rt.get_next();
+        auto const next_outcome = rt.get_next_into(req);
         if (!next_outcome.is_success()) {
             if (next_outcome.get_failure() == aws::http::response_code::REQUEST_NOT_MADE) {
                 ++retries;
@@ -525,7 +602,6 @@ void run_handler(std::function<invocation_response(invocation_request const&)> c
 
         retries = 0;
 
-        auto const req = std::move(next_outcome).get_result();
         logging::log_info(LOG_TAG, "Invoking user handler");
         const invocation_response res = handler(req);
         logging::log_info(LOG_TAG, "Invoking user handler completed.");
