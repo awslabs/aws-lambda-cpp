@@ -367,7 +367,7 @@ runtime::next_outcome runtime::get_next()
     return {std::move(req)};
 }
 
-runtime::post_outcome runtime::get_next_into(invocation_request& req)
+outcome<no_result, aws::http::response_code> runtime::get_next_into(invocation_request& req)
 {
     clear_request(req);
     next_response resp(req);

@@ -181,3 +181,61 @@ TEST(RequestReuse, nothing_carries_over_between_invocations)
         EXPECT_EQ(0, seen[i].deadline.time_since_epoch().count());
     }
 }
+
+TEST(RequestReuse, get_next_into_replaces_the_request_and_reuses_its_memory)
+{
+    std::string const large(1 << 20, 'x');
+    mock_runtime_api api(
+        {chunked("Lambda-Runtime-Aws-Request-Id: first\r\nLambda-Runtime-Aws-Tenant-Id: tenant\r\n", large),
+         chunked("Lambda-Runtime-Aws-Request-Id: second\r\n", "small")});
+    runtime rt("http://" + api.address());
+    auto const response = invocation_response::success("ok", "text/plain");
+    invocation_request req;
+
+    ASSERT_TRUE(rt.get_next_into(req).is_success());
+    EXPECT_TRUE(large == req.payload);
+    EXPECT_EQ("first", req.request_id);
+    EXPECT_EQ("tenant", req.tenant_id);
+    char const* const memory = req.payload.data();
+    ASSERT_TRUE(rt.post_success(req.request_id, response).is_success());
+
+    ASSERT_TRUE(rt.get_next_into(req).is_success());
+    EXPECT_EQ("small", req.payload);
+    EXPECT_EQ("second", req.request_id);
+    EXPECT_EQ("", req.tenant_id);
+    EXPECT_TRUE(memory == req.payload.data());
+    ASSERT_TRUE(rt.post_success(req.request_id, response).is_success());
+}
+
+TEST(RequestReuse, get_next_returns_independent_requests)
+{
+    mock_runtime_api api(
+        {chunked("Lambda-Runtime-Aws-Request-Id: first\r\n", "one"),
+         chunked("Lambda-Runtime-Aws-Request-Id: second\r\n", "two")});
+    runtime rt("http://" + api.address());
+    auto const response = invocation_response::success("ok", "text/plain");
+
+    auto const first = rt.get_next();
+    ASSERT_TRUE(first.is_success());
+    ASSERT_TRUE(rt.post_success("first", response).is_success());
+    auto const second = rt.get_next();
+    ASSERT_TRUE(second.is_success());
+    ASSERT_TRUE(rt.post_success("second", response).is_success());
+
+    EXPECT_EQ("one", first.get_result().payload);
+    EXPECT_EQ("first", first.get_result().request_id);
+    EXPECT_EQ("two", second.get_result().payload);
+    EXPECT_EQ("second", second.get_result().request_id);
+}
+
+TEST(RequestReuse, get_next_into_reports_an_http_failure)
+{
+    mock_runtime_api api({"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"});
+    runtime rt("http://" + api.address());
+    invocation_request req;
+    auto const outcome = rt.get_next_into(req);
+    // Finish the exchange before asserting, so the mock's thread can exit.
+    rt.post_success("id", invocation_response::success("ok", "text/plain"));
+    ASSERT_FALSE(outcome.is_success());
+    EXPECT_EQ(aws::http::response_code::INTERNAL_SERVER_ERROR, outcome.get_failure());
+}
