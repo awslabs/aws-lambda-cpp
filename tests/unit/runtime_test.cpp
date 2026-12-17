@@ -6,7 +6,7 @@
 
 using namespace aws::lambda_runtime;
 
-TEST(ThreadLocalCurl, runtime_construction_succeeds)
+TEST(RuntimeTest, runtime_construction_succeeds)
 {
     runtime rt("http://127.0.0.1:9001");
     auto outcome = rt.get_next();
@@ -14,7 +14,7 @@ TEST(ThreadLocalCurl, runtime_construction_succeeds)
     ASSERT_FALSE(outcome.is_success());
 }
 
-TEST(ThreadLocalCurl, multiple_runtimes_on_same_thread_do_not_crash)
+TEST(RuntimeTest, multiple_runtimes_on_same_thread_do_not_crash)
 {
     {
         runtime rt1("http://127.0.0.1:9001");
@@ -28,7 +28,7 @@ TEST(ThreadLocalCurl, multiple_runtimes_on_same_thread_do_not_crash)
     }
 }
 
-TEST(ThreadLocalCurl, concurrent_runtimes_on_different_threads)
+TEST(RuntimeTest, concurrent_runtimes_on_different_threads)
 {
     constexpr int num_threads = 4;
     std::vector<std::thread> threads;
@@ -38,7 +38,7 @@ TEST(ThreadLocalCurl, concurrent_runtimes_on_different_threads)
         threads.emplace_back([&successes]() {
             runtime rt("http://127.0.0.1:9001");
             auto outcome = rt.get_next();
-            // Connection will fail but runtime should not crash or corrupt state
+            // Connection will fail but separate runtime instances per thread should not crash or corrupt state
             if (!outcome.is_success()) {
                 successes.fetch_add(1);
             }
@@ -52,7 +52,7 @@ TEST(ThreadLocalCurl, concurrent_runtimes_on_different_threads)
     ASSERT_EQ(successes.load(), num_threads);
 }
 
-TEST(ThreadLocalCurl, sequential_requests_on_same_runtime)
+TEST(RuntimeTest, sequential_requests_on_same_runtime)
 {
     runtime rt("http://127.0.0.1:9001");
     for (int i = 0; i < 5; ++i) {
@@ -61,7 +61,7 @@ TEST(ThreadLocalCurl, sequential_requests_on_same_runtime)
     }
 }
 
-TEST(ThreadLocalCurl, post_success_with_invocation_id_does_not_crash)
+TEST(RuntimeTest, post_success_with_invocation_id_does_not_crash)
 {
     runtime rt("http://127.0.0.1:9001");
     auto response = invocation_response::success("test payload", "application/json");
@@ -70,7 +70,7 @@ TEST(ThreadLocalCurl, post_success_with_invocation_id_does_not_crash)
     ASSERT_FALSE(outcome.is_success());
 }
 
-TEST(ThreadLocalCurl, post_failure_with_invocation_id_does_not_crash)
+TEST(RuntimeTest, post_failure_with_invocation_id_does_not_crash)
 {
     runtime rt("http://127.0.0.1:9001");
     auto response = invocation_response::failure("error msg", "TestError", "");
