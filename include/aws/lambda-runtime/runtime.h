@@ -195,6 +195,8 @@ public:
     runtime(std::string const& endpoint, std::string const& user_agent);
     runtime(std::string const& endpoint);
     ~runtime();
+    runtime(runtime const&) = delete;
+    runtime& operator=(runtime const&) = delete;
 
     /**
      * Ask lambda for an invocation.
@@ -228,7 +230,7 @@ public:
 
 private:
     void set_curl_next_options();
-    static void set_curl_post_result_options();
+    void set_curl_post_result_options();
     post_outcome do_post(
         std::string const& url,
         std::string const& content_type,
@@ -238,6 +240,7 @@ private:
     std::string const m_user_agent_header;
     std::string const m_resolved_tls_profile_header;
     std::array<std::string const, 3> const m_endpoints;
+    CURL* const m_curl_handle;
 };
 
 inline std::chrono::milliseconds invocation_request::get_time_remaining() const
